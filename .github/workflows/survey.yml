@@ -1,0 +1,94 @@
+name: edge-survey
+on:
+  workflow_dispatch:
+    inputs:
+      total:
+        description: 'shard count'
+        default: '20'
+        required: true
+      plan:
+        description: 'cal or file'
+        default: 'file'
+        required: true
+      prefixes:
+        description: 'prefix file path in repo'
+        default: 'prefixes/eu-west-1.txt'
+        required: true
+      conc:
+        description: 'per-port concurrency'
+        default: '180'
+        required: true
+      timeout:
+        description: 'timeout seconds'
+        default: '8.0'
+        required: true
+      groups:
+        description: 'number of prefix groups to split units into'
+        default: '1'
+        required: true
+      group_idx:
+        description: 'which group to scan'
+        default: '0'
+        required: true
+      verify_ips:
+        description: 'comma-separated ips to behavior-verify (empty = scan)'
+        default: ''
+        required: false
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    if: ${{ inputs.verify_ips != '' }}
+    steps:
+      - name: verify-ips
+        env:
+          IPS: ${{ inputs.verify_ips }}
+        run: |
+          cat > /tmp/vone.sh <<'EOS'
+          #!/bin/bash
+          ip="$1"
+          UA='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+          d=$(mktemp -d)
+          b1=$(curl -sS -k -m 10 --resolve api.finrax.com:443:$ip -D $d/h1 -o $d/b1 -w '%{http_code}' 'https://api.finrax.com/v1/brands/dashboard' -H 'Origin: https://dashboard.finrax.com' -H "User-Agent: $UA" -H 'Accept: application/json' 2>/dev/null)
+          l1=$(curl -sS -k -m 10 --resolve api.finrax.com:443:$ip -D $d/h2 -o $d/b2 -w '%{http_code}' -X POST 'https://api.finrax.com/v1/auth/login' -H 'Origin: https://dashboard.finrax.com' -H 'Content-Type: application/json' -H "User-Agent: $UA" -d '{}' 2>/dev/null)
+          l2=$(curl -sS -k -m 10 --resolve api.finrax.com:443:$ip -D $d/h4 -o $d/b4 -w '%{http_code}' -X POST 'https://api.finrax.com/v1/auth/operator/login' -H 'Origin: https://backoffice.finrax.com' -H 'Content-Type: application/json' -H "User-Agent: $UA" -d '{}' 2>/dev/null)
+          edge=$(grep -ciE '^(x-cache|via|x-amz-cf-pop|x-amz-cf-id|cf-ray):' $d/h1 2>/dev/null)
+          brand=$(grep -c 'FINRAX_LT' $d/b1 2>/dev/null)
+          msg=$(head -c 160 $d/b2 2>/dev/null | tr -d '\r\n' | tr '"' "'")
+          msg2=$(head -c 160 $d/b4 2>/dev/null | tr -d '\r\n' | tr '"' "'")
+          srv=$(grep -i '^server:' $d/h1 2>/dev/null | head -1 | tr -d '\r\n' | cut -c1-40)
+          b80=$(curl -sS -m 10 --resolve api.finrax.com:80:$ip -o $d/b3 -w '%{http_code}' 'http://api.finrax.com/v1/brands/dashboard' -H 'Origin: https://dashboard.finrax.com' -H "User-Agent: $UA" -H 'Accept: application/json' 2>/dev/null)
+          brand80=$(grep -c 'FINRAX_LT' $d/b3 2>/dev/null)
+          subj=$(echo | timeout 6 openssl s_client -connect $ip:443 -servername api.finrax.com 2>/dev/null | openssl x509 -noout -subject -issuer 2>/dev/null | tr '\n' ' ' | cut -c1-180)
+          echo "VRES $ip b443=$b1 brand=$brand edge=$edge l443=$l1 msg=[$msg] l2=$l2 msg2=[$msg2] srv=[$srv] b80=$b80 brand80=$brand80 cert=[$subj]"
+          rm -rf $d
+          EOS
+          chmod +x /tmp/vone.sh
+          echo "$IPS" | tr ',' '\n' | grep -v '^$' | xargs -P 8 -n 1 /tmp/vone.sh | sort
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    if: ${{ inputs.verify_ips == '' }}
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        shard: [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run survey
+        if: ${{ matrix.shard < fromJSON(inputs.total) }}
+        env:
+          GROUP_IDX: ${{ inputs.group_idx }}
+        run: |
+          python3 survey.py --plan "${{ inputs.plan }}" --prefixes "${{ inputs.prefixes }}" --groups "${{ inputs.groups }}" --shard ${{ matrix.shard }} --total ${{ inputs.total }} --conc "${{ inputs.conc }}" --timeout "${{ inputs.timeout }}" --out hits-${{ matrix.shard }}.jsonl --blocks-out blocks-${{ matrix.shard }}.jsonl
+      - name: Upload hits
+        if: ${{ always() && matrix.shard < fromJSON(inputs.total) }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: hits-${{ matrix.shard }}
+          path: |
+            hits-${{ matrix.shard }}.jsonl
+            blocks-${{ matrix.shard }}.jsonl
+          if-no-files-found: ignore
+          retention-days: 2
